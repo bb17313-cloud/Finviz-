@@ -9,7 +9,13 @@ import pytz
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
-from googletrans import Translator
+
+try:
+    from deep_translator import GoogleTranslator
+    HAS_TRANSLATOR = True
+except ImportError:
+    GoogleTranslator = None
+    HAS_TRANSLATOR = False
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 CHAT_ID = os.getenv("CHAT_ID")
@@ -70,7 +76,6 @@ def create_finviz_session():
 finviz_session = create_finviz_session()
 sec_session = requests.Session()
 sec_session.headers.update(SEC_HEADERS)
-translator = Translator()
 
 _cik_cache = None
 _cik_cache_time = 0.0
@@ -107,7 +112,10 @@ def load_state():
 
 def save_state(state):
     try:
-        tmp_file = f"{STATE_FILE}.tmp"
+        state_dir = os.path.dirname(os.path.abspath(STATE_FILE))
+        if state_dir:
+            os.makedirs(state_dir, exist_ok=True)
+        tmp_file = f"{STATE_FILE}.tmp.{os.getpid()}"
         with open(tmp_file, "w", encoding="utf-8") as f:
             json.dump(state, f, ensure_ascii=False, indent=2)
         os.replace(tmp_file, STATE_FILE)
@@ -116,18 +124,18 @@ def save_state(state):
 
 
 def translate_to_arabic(text):
-    global translator
     if not text or text == "لايوجد":
         return "لايوجد"
+    if not HAS_TRANSLATOR or GoogleTranslator is None:
+        return text
     for attempt in range(2):
         try:
-            translated = translator.translate(text, dest="ar")
-            if translated and getattr(translated, "text", None):
-                return translated.text
+            translated = GoogleTranslator(source="auto", target="ar").translate(text)
+            if translated and isinstance(translated, str) and translated.strip():
+                return translated.strip()
         except Exception as e:
             if attempt == 0:
-                translator = Translator()
-                time.sleep(0.4)
+                time.sleep(0.5)
             else:
                 print(f"⚠️ خطأ في الترجمة: {e}")
     return text
@@ -222,7 +230,7 @@ def fetch_finviz_signal(signal, limit=30):
 def fetch_stock_news(ticker):
     now = time.time()
     cached = _news_cache.get(ticker)
-    if cached and (now - cached[0]) < 900:  # كاش 15 دقيقة لنفس السهم
+    if cached and (now - cached[0]) < 900:
         return cached[1]
 
     result = "لايوجد"
@@ -358,7 +366,7 @@ def get_sec_description(f_form, f_items=""):
 def get_sec_cik_map():
     global _cik_cache, _cik_cache_time
     now = time.time()
-    if _cik_cache is not None and (now - _cik_cache_time) < 86400:  # تحديث يومي لملف CIK
+    if _cik_cache is not None and (now - _cik_cache_time) < 86400:
         return _cik_cache
     try:
         res = sec_session.get("https://www.sec.gov/files/company_tickers.json", timeout=8)
@@ -381,7 +389,7 @@ def fetch_sec_filings_only(symbol):
     symbol = symbol.upper().strip()
     now = time.time()
     cached = _sec_cache.get(symbol)
-    if cached and (now - cached[0]) < 1800:  # كاش 30 دقيقة لإفصاحات السهم
+    if cached and (now - cached[0]) < 1800:
         return cached[1]
 
     filings = []
@@ -572,7 +580,7 @@ def get_market_session_and_name():
 
 def filter_signal_stocks(raw_stocks, session_key, positive_only=False, skip_tickers=None):
     skip_tickers = skip_tickers or set()
-    min_volume = get_min_volume(session_key)
+    min_volume = get_min_volume(session_name := session_key)
     valid = []
 
     for stock in raw_stocks:
