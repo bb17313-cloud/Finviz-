@@ -17,6 +17,7 @@ STATE_FILE = os.getenv("RADAR_STATE_FILE", "radar_state.json")
 RADAR_SESSION_ENV = (os.getenv("RADAR_SESSION") or "").strip().upper()
 INTERVAL_SECONDS = int(os.getenv("RADAR_INTERVAL_SECONDS", "180"))  # كل 3 دقائق
 MAX_RUN_SECONDS = int(os.getenv("RADAR_MAX_RUN_SECONDS", "3600"))    # يتوافق مع max_run في الـ workflow
+CYCLE_SAFETY_BUFFER = int(os.getenv("RADAR_CYCLE_BUFFER", "20"))     # هامش أمان قبل بداية الدورة التالية
 
 FINVIZ_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
@@ -25,6 +26,10 @@ FINVIZ_HEADERS = {
     "Referer": "https://finviz.com/",
     "Connection": "keep-alive",
     "Upgrade-Insecure-Requests": "1",
+}
+
+SEC_HEADERS = {
+    "User-Agent": os.getenv("SEC_USER_AGENT", "StockRadarBot/1.1 (contact@stockradar.com)")
 }
 
 SESSION_CONFIG = {
@@ -50,7 +55,7 @@ def create_finviz_session():
     session = requests.Session()
     retry = Retry(
         total=3,
-        backoff_factor=2,
+        backoff_factor=1.5,
         status_forcelist=[403, 429, 500, 502, 503, 504],
         allowed_methods=["GET"],
         raise_on_status=False,
@@ -63,7 +68,14 @@ def create_finviz_session():
 
 
 finviz_session = create_finviz_session()
+sec_session = requests.Session()
+sec_session.headers.update(SEC_HEADERS)
 translator = Translator()
+
+_cik_cache = None
+_cik_cache_time = 0.0
+_news_cache = {}
+_sec_cache = {}
 
 
 def load_state():
@@ -95,8 +107,10 @@ def load_state():
 
 def save_state(state):
     try:
-        with open(STATE_FILE, "w", encoding="utf-8") as f:
+        tmp_file = f"{STATE_FILE}.tmp"
+        with open(tmp_file, "w", encoding="utf-8") as f:
             json.dump(state, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_file, STATE_FILE)
     except Exception as e:
         print(f"⚠️ تعذر حفظ ملف الحالة {STATE_FILE}: {e}")
 
@@ -113,7 +127,7 @@ def translate_to_arabic(text):
         except Exception as e:
             if attempt == 0:
                 translator = Translator()
-                time.sleep(0.5)
+                time.sleep(0.4)
             else:
                 print(f"⚠️ خطأ في الترجمة: {e}")
     return text
@@ -188,7 +202,7 @@ class FinvizNewsParser(HTMLParser):
 
 def fetch_finviz_signal(signal, limit=30):
     url = f"https://finviz.com/screener.ashx?v=111&s={signal}"
-    time.sleep(random.uniform(1.5, 3.0))
+    time.sleep(random.uniform(1.0, 2.0))
     res = finviz_session.get(url, timeout=20)
     res.raise_for_status()
     parser = FinvizRowsParser()
@@ -206,9 +220,15 @@ def fetch_finviz_signal(signal, limit=30):
 
 
 def fetch_stock_news(ticker):
+    now = time.time()
+    cached = _news_cache.get(ticker)
+    if cached and (now - cached[0]) < 900:  # كاش 15 دقيقة لنفس السهم
+        return cached[1]
+
+    result = "لايوجد"
     try:
         url = f"https://finviz.com/quote.ashx?t={ticker}"
-        time.sleep(random.uniform(1.0, 2.0))
+        time.sleep(random.uniform(0.6, 1.2))
         res = finviz_session.get(url, timeout=12)
         if res.status_code == 200:
             parser = FinvizNewsParser()
@@ -217,10 +237,12 @@ def fetch_stock_news(ticker):
                 latest_news = parser.headlines[0]
                 if len(latest_news) > 90:
                     latest_news = latest_news[:87] + "..."
-                return translate_to_arabic(latest_news)
+                result = translate_to_arabic(latest_news)
     except Exception as e:
         print(f"⚠️ خطأ في جلب أخبار السهم لـ {ticker}: {e}")
-    return "لايوجد"
+
+    _news_cache[ticker] = (now, result)
+    return result
 
 
 def send_telegram_message(message, parse_mode="HTML"):
@@ -247,8 +269,24 @@ def send_telegram_message(message, parse_mode="HTML"):
 
 
 def to_float(value):
+    if value is None:
+        return None
+    s = str(value).replace(",", "").replace("%", "").replace("x", "").strip()
+    if not s or s in {"-", "nan", "None"}:
+        return None
+    multiplier = 1.0
+    suffix = s[-1].upper()
+    if suffix == "K":
+        multiplier = 1_000.0
+        s = s[:-1]
+    elif suffix == "M":
+        multiplier = 1_000_000.0
+        s = s[:-1]
+    elif suffix == "B":
+        multiplier = 1_000_000_000.0
+        s = s[:-1]
     try:
-        return float(str(value).replace(",", "").replace("%", "").replace("x", "").strip())
+        return float(s) * multiplier
     except (TypeError, ValueError):
         return None
 
@@ -260,11 +298,11 @@ def get_rel_vol_status(rvol_value):
     if val > 3.0:
         return "استثنائي"
     elif val >= 1.5:
-        return "اعلى"
+        return "أعلى"
     elif val >= 0.8:
         return "عادي"
     else:
-        return "ظعيف"
+        return "ضعيف"
 
 
 SEC_8K_ITEMS = {
@@ -317,51 +355,70 @@ def get_sec_description(f_form, f_items=""):
     return prefix + "إفصاح رسمي"
 
 
+def get_sec_cik_map():
+    global _cik_cache, _cik_cache_time
+    now = time.time()
+    if _cik_cache is not None and (now - _cik_cache_time) < 86400:  # تحديث يومي لملف CIK
+        return _cik_cache
+    try:
+        res = sec_session.get("https://www.sec.gov/files/company_tickers.json", timeout=8)
+        if res.status_code == 200:
+            mapping = {}
+            for _, val in res.json().items():
+                t = str(val.get("ticker", "")).upper().strip()
+                cik_raw = str(val.get("cik_str", "")).strip()
+                if t and cik_raw:
+                    mapping[t] = cik_raw
+            _cik_cache = mapping
+            _cik_cache_time = now
+            return mapping
+    except Exception as e:
+        print(f"⚠️ خطأ في تحديث قائمة CIK من SEC: {e}")
+    return _cik_cache or {}
+
+
 def fetch_sec_filings_only(symbol):
     symbol = symbol.upper().strip()
-    sec_headers = {"User-Agent": "StockRadarBot/1.0 (contact@stockradar.com)"}
+    now = time.time()
+    cached = _sec_cache.get(symbol)
+    if cached and (now - cached[0]) < 1800:  # كاش 30 دقيقة لإفصاحات السهم
+        return cached[1]
+
     filings = []
     cik_str_val = None
     try:
-        tickers_res = requests.get("https://www.sec.gov/files/company_tickers.json", headers=sec_headers, timeout=8)
-        if tickers_res.status_code == 200:
-            tickers_data = tickers_res.json()
-            cik = None
-            cik_raw = None
-            for _, val in tickers_data.items():
-                if val.get("ticker", "").upper() == symbol:
-                    cik_raw = str(val.get("cik_str"))
-                    cik = cik_raw.zfill(10)
-                    cik_str_val = cik_raw
-                    break
-            if cik:
-                sub_url = f"https://data.sec.gov/submissions/CIK{cik}.json"
-                sub_res = requests.get(sub_url, headers=sec_headers, timeout=8)
-                if sub_res.status_code == 200:
-                    recent = sub_res.json().get("filings", {}).get("recent", {})
-                    forms = recent.get("form", [])
-                    accession_numbers = recent.get("accessionNumber", [])
-                    primary_docs = recent.get("primaryDocument", [])
-                    filing_dates = recent.get("filingDate", [])
-                    filing_items = recent.get("items", [])
-                    for i in range(min(5, len(forms))):
-                        f_form = forms[i]
-                        f_items = filing_items[i] if i < len(filing_items) else ""
-                        f_date = filing_dates[i]
-                        acc_num = accession_numbers[i]
-                        acc_clean = acc_num.replace("-", "")
-                        p_doc = primary_docs[i]
-                        if p_doc:
-                            filing_url = f"https://www.sec.gov/Archives/edgar/data/{cik_raw}/{acc_clean}/{p_doc}"
-                        else:
-                            filing_url = f"https://www.sec.gov/Archives/edgar/data/{cik_raw}/{acc_clean}/{acc_num}-index.htm"
-                        filings.append({
-                            "form": f_form,
-                            "date": f_date,
-                            "url": filing_url,
-                            "accession": acc_num,
-                            "brief": get_sec_description(f_form, f_items),
-                        })
+        cik_map = get_sec_cik_map()
+        cik_raw = cik_map.get(symbol)
+        if cik_raw:
+            cik_str_val = cik_raw
+            cik_padded = cik_raw.zfill(10)
+            sub_url = f"https://data.sec.gov/submissions/CIK{cik_padded}.json"
+            sub_res = sec_session.get(sub_url, timeout=8)
+            if sub_res.status_code == 200:
+                recent = sub_res.json().get("filings", {}).get("recent", {})
+                forms = recent.get("form", [])
+                accession_numbers = recent.get("accessionNumber", [])
+                primary_docs = recent.get("primaryDocument", [])
+                filing_dates = recent.get("filingDate", [])
+                filing_items = recent.get("items", [])
+                for i in range(min(5, len(forms))):
+                    f_form = forms[i]
+                    f_items = filing_items[i] if i < len(filing_items) else ""
+                    f_date = filing_dates[i]
+                    acc_num = accession_numbers[i]
+                    acc_clean = acc_num.replace("-", "")
+                    p_doc = primary_docs[i]
+                    if p_doc:
+                        filing_url = f"https://www.sec.gov/Archives/edgar/data/{cik_raw}/{acc_clean}/{p_doc}"
+                    else:
+                        filing_url = f"https://www.sec.gov/Archives/edgar/data/{cik_raw}/{acc_clean}/{acc_num}-index.htm"
+                    filings.append({
+                        "form": f_form,
+                        "date": f_date,
+                        "url": filing_url,
+                        "accession": acc_num,
+                        "brief": get_sec_description(f_form, f_items),
+                    })
     except Exception as e:
         print(f"⚠️ خطأ في جلب إفصاحات SEC لـ {symbol}: {e}")
 
@@ -380,17 +437,16 @@ def fetch_sec_filings_only(symbol):
             if len(sec_lines) >= 4:
                 break
     sec_summary = "\n".join(sec_lines) if sec_lines else "• لا توجد إفصاحات حديثة"
-    return sec_summary, cik_str_val, latest_accession
+    output = (sec_summary, cik_str_val, latest_accession)
+    _sec_cache[symbol] = (now, output)
+    return output
 
 
 def is_excluded_sector(stock):
     sector = str(stock.get("sector", "")).lower()
     industry = str(stock.get("industry", "")).lower()
     exclude_keywords = ["bank", "insurance", "restaurant", "beverage"]
-    for kw in exclude_keywords:
-        if kw in sector or kw in industry:
-            return True
-    return False
+    return any(kw in sector or kw in industry for kw in exclude_keywords)
 
 
 def get_min_volume(session_name):
@@ -403,18 +459,19 @@ def get_min_volume(session_name):
     return 10000
 
 
-def send_stock_cards(session_name, stocks, signal_label, stock_state, positive_only=False, skip_tickers=None):
+def send_stock_cards(session_name, stocks, signal_label, stock_state, positive_only=False, skip_tickers=None, deadline=None, on_sent=None):
     sent = 0
     skip_tickers = skip_tickers or set()
     min_volume = get_min_volume(session_name)
 
     for stock in stocks:
+        if deadline is not None and time.time() >= deadline:
+            print("⏳ تم الوصول لمهلة الأمان للدورة؛ تأجيل بقية البطاقات للدورة القادمة.")
+            break
+
         ticker = str(stock.get("row_key", "")).strip().upper()
         price = to_float(stock.get("price"))
-        if not ticker or price is None or price <= 0:
-            continue
-
-        if ticker in skip_tickers:
+        if not ticker or price is None or price <= 0 or ticker in skip_tickers:
             continue
 
         volume = to_float(stock.get("volume"))
@@ -431,7 +488,6 @@ def send_stock_cards(session_name, stocks, signal_label, stock_state, positive_o
 
         key = f"{session_name}:{ticker}"
         last = stock_state.get(key)
-
         if last and price <= last["price"]:
             continue
 
@@ -440,7 +496,7 @@ def send_stock_cards(session_name, stocks, signal_label, stock_state, positive_o
         stock_news = fetch_stock_news(ticker)
         sec_summary, cik_val, _ = fetch_sec_filings_only(ticker)
 
-        rel_vol = str(stock.get("revol", "")).strip() or str(stock.get("rel_volume", "")).strip()
+        rel_vol = str(stock.get("revol", "")).strip() or str(stock.get("rel_volume", "")).strip() or str(stock.get("relvolume", "")).strip()
         float_val = str(stock.get("float", "")).strip()
 
         tv_url = f"https://www.tradingview.com/chart/?symbol={ticker}"
@@ -477,7 +533,9 @@ def send_stock_cards(session_name, stocks, signal_label, stock_state, positive_o
         if send_telegram_message(message, parse_mode="HTML"):
             stock_state[key] = {"price": price, "alert_no": alert_no}
             sent += 1
-            time.sleep(1.5)
+            if on_sent:
+                on_sent()
+            time.sleep(1.0)
 
     return sent
 
@@ -618,32 +676,36 @@ def build_summary_report(session_key, session_title, signals_data, state):
     return "\n".join(lines)
 
 
-def run_individual_alerts(session_name, signals_data, stock_state):
+def run_individual_alerts(session_name, signals_data, state, deadline=None):
+    stock_state = state.setdefault("stocks", {})
     seen_tickers = set()
+    persist_cb = lambda: save_state(state)
 
-    top_gainers = signals_data.get("ta_topgainers", [])
-    send_stock_cards(session_name, top_gainers, "Top Gainers", stock_state)
-    for s in top_gainers:
-        t = str(s.get("row_key", "")).strip().upper()
-        if t:
-            seen_tickers.add(t)
+    stages = [
+        ("ta_topgainers", "Top Gainers", False),
+        ("ta_newhigh", "New High", False),
+        ("ta_mostactive", "Most Active", True),
+        ("ta_unusualvolume", "Unusual Volume", True),
+    ]
 
-    new_highs = signals_data.get("ta_newhigh", [])
-    send_stock_cards(session_name, new_highs, "New High", stock_state, skip_tickers=seen_tickers)
-    for s in new_highs:
-        t = str(s.get("row_key", "")).strip().upper()
-        if t:
-            seen_tickers.add(t)
-
-    most_active = signals_data.get("ta_mostactive", [])
-    send_stock_cards(session_name, most_active, "Most Active", stock_state, positive_only=True, skip_tickers=seen_tickers)
-    for s in most_active:
-        t = str(s.get("row_key", "")).strip().upper()
-        if t:
-            seen_tickers.add(t)
-
-    unusual_volume = signals_data.get("ta_unusualvolume", [])
-    send_stock_cards(session_name, unusual_volume, "Unusual Volume", stock_state, positive_only=True, skip_tickers=seen_tickers)
+    for sig_key, sig_label, pos_only in stages:
+        if deadline is not None and time.time() >= deadline:
+            break
+        batch = signals_data.get(sig_key, [])
+        send_stock_cards(
+            session_name,
+            batch,
+            sig_label,
+            stock_state,
+            positive_only=pos_only,
+            skip_tickers=seen_tickers,
+            deadline=deadline,
+            on_sent=persist_cb,
+        )
+        for s in batch:
+            t = str(s.get("row_key", "")).strip().upper()
+            if t:
+                seen_tickers.add(t)
 
 
 def seconds_to_next_session_start():
@@ -687,6 +749,10 @@ def run_session_batch():
                 next_tick = time.time()
             last_session_key = session_key
 
+            cycle_start = time.time()
+            max_end = start_time + MAX_RUN_SECONDS - 2
+            alert_deadline = min(cycle_start + max(30, INTERVAL_SECONDS - CYCLE_SAFETY_BUFFER), max_end)
+
             try:
                 signals_data = fetch_all_signals()
 
@@ -695,9 +761,10 @@ def run_session_batch():
                 if report_message:
                     if send_telegram_message(report_message, parse_mode="HTML"):
                         print("✅ تم إرسال التقرير المجمع بنجاح.")
+                        save_state(state)
 
                 print(f"⏳ فحص وإرسال التنبيهات الفردية لـ ({session_title})...")
-                run_individual_alerts(session_key, signals_data, state.setdefault("stocks", {}))
+                run_individual_alerts(session_key, signals_data, state, deadline=alert_deadline)
                 save_state(state)
             except Exception as e:
                 print(f"❌ خطأ في الدورة الحالية (سيستمر الرادار): {e}")
