@@ -2,9 +2,11 @@ name: Stock Finviz & SEC Radar
 
 on:
   schedule:
-    # كل 20 دقيقة (دقائق 7 و27 و47) لتجنب ازدحام بداية الساعة؛ concurrency يضمن تشغيلاً واحداً فعّالاً وآخر منتظراً فقط
-    - cron: '7-59/20 8-23 * * 1-5'
-    - cron: '7-59/20 0-1 * * 2-6'
+    # تشغيل الجدولة كل 5 دقائق طوال ساعات السوق الأمريكي (Pre-market + Regular + After-hours)
+    # يغطي التوقيت الصيفي والشتوي (08:00 UTC إلى 01:00 UTC)
+    # concurrency يضمن تشغيل نسخة واحدة فقط في كل وقت، وإقلاع النسخة التالية فور انتهاء الحالية
+    - cron: '*/5 8-23 * * 1-5'
+    - cron: '*/5 0-1 * * 2-6'
 
   workflow_dispatch: # تشغيل يدوي في أي وقت
 
@@ -15,36 +17,94 @@ concurrency:
 jobs:
   run-radar:
     runs-on: ubuntu-latest
+    # الحد الأقصى للمهمة الواحدة 65 دقيقة (تتطابق مع 3600 ثانية تشغيل + وقت التجهيز)
     timeout-minutes: 65
 
     steps:
+      - name: Check US Market Hours & Session
+        id: market_check
+        run: |
+          python3 -c '
+          import datetime, pytz, os
+
+          ny_tz = pytz.timezone("America/New_York")
+          now_ny = datetime.datetime.now(ny_tz)
+          weekday = now_ny.weekday() # 0=الإثنين ... 4=الجمعة
+          current_time = now_ny.time()
+
+          # تحديد أوقات السوق الأمريكي بتوقيت نيويورك:
+          # ما قبل السوق: 04:00 - 09:30
+          # السوق الرسمي: 09:30 - 16:00
+          # ما بعد السوق: 16:00 - 20:00
+          pre_start = datetime.time(3, 55)   # هامش 5 دقائق للإقلاع المبكر
+          reg_start = datetime.time(9, 30)
+          after_start = datetime.time(16, 0)
+          market_close = datetime.time(20, 5) # هامش 5 دقائق للإغلاق النهائي
+
+          is_open = (weekday < 5) and (pre_start <= current_time <= market_close)
+
+          if pre_start <= current_time < reg_start:
+              session = "PRE_MARKET"
+              session_end = now_ny.replace(hour=9, minute=30, second=0, microsecond=0)
+          elif reg_start <= current_time < after_start:
+              session = "REGULAR"
+              session_end = now_ny.replace(hour=16, minute=0, second=0, microsecond=0)
+          elif after_start <= current_time <= market_close:
+              session = "AFTER_HOURS"
+              session_end = now_ny.replace(hour=20, minute=0, second=0, microsecond=0)
+          else:
+              session = "CLOSED"
+              session_end = now_ny
+
+          # حساب الثواني المتبقية لنهاية الجلسة الحالية (بحد أقصى 3600 ثانية = ساعة)
+          # هذا يضمن إغلاق الجلسة عند نهايتها تماماً وإقلاع الجلسة الجديدة مستقلة فوراً
+          remaining = int((session_end - now_ny).total_seconds())
+          max_run = max(60, min(3600, remaining)) if is_open else 0
+
+          print(f"NY Time: {now_ny.strftime(\"%Y-%m-%d %H:%M:%S %Z\")} | Session: {session} | Open: {is_open} | Run Seconds: {max_run}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"is_open={str(is_open).lower()}\n")
+              f.write(f"session={session}\n")
+              f.write(f"max_run={max_run}\n")
+              f.write(f"ny_date={now_ny.strftime(\"%Y-%m-%d\")}\n")
+          '
+
       - name: Checkout Repository
+        if: steps.market_check.outputs.is_open == 'true' || github.event_name == 'workflow_dispatch'
         uses: actions/checkout@v4
 
       - name: Set up Python
+        if: steps.market_check.outputs.is_open == 'true' || github.event_name == 'workflow_dispatch'
         uses: actions/setup-python@v5
         with:
           python-version: '3.10'
 
       - name: Cache Radar State
+        if: steps.market_check.outputs.is_open == 'true' || github.event_name == 'workflow_dispatch'
         uses: actions/cache@v4
         with:
           path: radar_state.json
-          key: radar-state-${{ github.run_id }}
+          # عزل حالة كل يوم وكل جلسة على حدة لتبدأ كل جلسة وتغلق بنظافة
+          key: radar-state-${{ steps.market_check.outputs.ny_date }}-${{ steps.market_check.outputs.session }}-${{ github.run_id }}
           restore-keys: |
-            radar-state-
+            radar-state-${{ steps.market_check.outputs.ny_date }}-${{ steps.market_check.outputs.session }}-
+            radar-state-${{ steps.market_check.outputs.ny_date }}-
 
       - name: Install Dependencies
+        if: steps.market_check.outputs.is_open == 'true' || github.event_name == 'workflow_dispatch'
         run: |
           python -m pip install --upgrade pip
           pip install requests pytz googletrans==4.0.0-rc1
 
       - name: Run Radar Script
+        if: steps.market_check.outputs.is_open == 'true' || github.event_name == 'workflow_dispatch'
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHAT_ID: ${{ secrets.CHAT_ID }}
           RADAR_STATE_FILE: radar_state.json
+          RADAR_SESSION: ${{ steps.market_check.outputs.session }}
           RADAR_INTERVAL_SECONDS: "180"
-          RADAR_MAX_RUN_SECONDS: "3300"
+          RADAR_MAX_RUN_SECONDS: ${{ steps.market_check.outputs.max_run || '3600' }}
         run: |
           python main.py
