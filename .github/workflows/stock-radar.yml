@@ -24,7 +24,7 @@ jobs:
       - name: Check US Market Hours & Session
         id: market_check
         run: |
-          python3 -c '
+          python3 - <<'EOF'
           import datetime, pytz, os
 
           ny_tz = pytz.timezone("America/New_York")
@@ -61,14 +61,17 @@ jobs:
           remaining = int((session_end - now_ny).total_seconds())
           max_run = max(60, min(3600, remaining)) if is_open else 0
 
-          print(f"NY Time: {now_ny.strftime(\"%Y-%m-%d %H:%M:%S %Z\")} | Session: {session} | Open: {is_open} | Run Seconds: {max_run}")
+          ny_time_str = now_ny.strftime("%Y-%m-%d %H:%M:%S %Z")
+          ny_date_str = now_ny.strftime("%Y-%m-%d")
+
+          print(f"NY Time: {ny_time_str} | Session: {session} | Open: {is_open} | Run Seconds: {max_run}")
 
           with open(os.environ["GITHUB_OUTPUT"], "a") as f:
               f.write(f"is_open={str(is_open).lower()}\n")
               f.write(f"session={session}\n")
               f.write(f"max_run={max_run}\n")
-              f.write(f"ny_date={now_ny.strftime(\"%Y-%m-%d\")}\n")
-          '
+              f.write(f"ny_date={ny_date_str}\n")
+          EOF
 
       - name: Checkout Repository
         if: steps.market_check.outputs.is_open == 'true' || github.event_name == 'workflow_dispatch'
