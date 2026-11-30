@@ -14,8 +14,9 @@ from googletrans import Translator
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 CHAT_ID = os.getenv("CHAT_ID")
 STATE_FILE = os.getenv("RADAR_STATE_FILE", "radar_state.json")
+RADAR_SESSION_ENV = (os.getenv("RADAR_SESSION") or "").strip().upper()
 INTERVAL_SECONDS = int(os.getenv("RADAR_INTERVAL_SECONDS", "180"))  # كل 3 دقائق
-MAX_RUN_SECONDS = int(os.getenv("RADAR_MAX_RUN_SECONDS", "3300"))    # 55 دقيقة كحد أقصى لكل تشغيل
+MAX_RUN_SECONDS = int(os.getenv("RADAR_MAX_RUN_SECONDS", "3600"))    # يتوافق مع max_run في الـ workflow
 
 FINVIZ_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
@@ -24,6 +25,24 @@ FINVIZ_HEADERS = {
     "Referer": "https://finviz.com/",
     "Connection": "keep-alive",
     "Upgrade-Insecure-Requests": "1",
+}
+
+SESSION_CONFIG = {
+    "PRE_MARKET": {
+        "key": "Pre-Market",
+        "title": "الأسهم الفعالة ماقبل السوق",
+        "min_volume": 1000,
+    },
+    "REGULAR": {
+        "key": "Main Session",
+        "title": "الأسهم الفعالة للجلسة الرئيسة",
+        "min_volume": 10000,
+    },
+    "AFTER_HOURS": {
+        "key": "Post-Market",
+        "title": "الأسهم الفعالة لجلسة post",
+        "min_volume": 10000,
+    },
 }
 
 
@@ -83,14 +102,21 @@ def save_state(state):
 
 
 def translate_to_arabic(text):
+    global translator
     if not text or text == "لايوجد":
         return "لايوجد"
-    try:
-        translated = translator.translate(text, dest="ar")
-        return translated.text
-    except Exception as e:
-        print(f"⚠️ خطأ في الترجمة: {e}")
-        return text
+    for attempt in range(2):
+        try:
+            translated = translator.translate(text, dest="ar")
+            if translated and getattr(translated, "text", None):
+                return translated.text
+        except Exception as e:
+            if attempt == 0:
+                translator = Translator()
+                time.sleep(0.5)
+            else:
+                print(f"⚠️ خطأ في الترجمة: {e}")
+    return text
 
 
 class FinvizRowsParser(HTMLParser):
@@ -367,10 +393,20 @@ def is_excluded_sector(stock):
     return False
 
 
+def get_min_volume(session_name):
+    if session_name == "Pre-Market":
+        return SESSION_CONFIG["PRE_MARKET"]["min_volume"]
+    if session_name == "Main Session":
+        return SESSION_CONFIG["REGULAR"]["min_volume"]
+    if session_name == "Post-Market":
+        return SESSION_CONFIG["AFTER_HOURS"]["min_volume"]
+    return 10000
+
+
 def send_stock_cards(session_name, stocks, signal_label, stock_state, positive_only=False, skip_tickers=None):
     sent = 0
     skip_tickers = skip_tickers or set()
-    min_volume = 1000 if session_name == "Pre-Market" else 10000
+    min_volume = get_min_volume(session_name)
 
     for stock in stocks:
         ticker = str(stock.get("row_key", "")).strip().upper()
@@ -453,26 +489,32 @@ def get_market_session_and_name():
     if now_ny.weekday() >= 5:
         return None, None
 
-    current_time = now_ny.time()
+    if RADAR_SESSION_ENV == "CLOSED":
+        return None, None
 
-    pre_start = datetime.strptime("04:00", "%H:%M").time()
+    if RADAR_SESSION_ENV in SESSION_CONFIG:
+        cfg = SESSION_CONFIG[RADAR_SESSION_ENV]
+        return cfg["key"], cfg["title"]
+
+    current_time = now_ny.time()
+    pre_start = datetime.strptime("03:55", "%H:%M").time()
     main_start = datetime.strptime("09:30", "%H:%M").time()
     main_end = datetime.strptime("16:00", "%H:%M").time()
-    post_end = datetime.strptime("20:00", "%H:%M").time()
+    post_end = datetime.strptime("20:05", "%H:%M").time()
 
     if pre_start <= current_time < main_start:
-        return "Pre-Market", "الأسهم الفعالة ماقبل السوق"
+        return SESSION_CONFIG["PRE_MARKET"]["key"], SESSION_CONFIG["PRE_MARKET"]["title"]
     elif main_start <= current_time < main_end:
-        return "Main Session", "الأسهم الفعالة للجلسة الرئيسة"
+        return SESSION_CONFIG["REGULAR"]["key"], SESSION_CONFIG["REGULAR"]["title"]
     elif main_end <= current_time <= post_end:
-        return "Post-Market", "الأسهم الفعالة لجلسة post"
+        return SESSION_CONFIG["AFTER_HOURS"]["key"], SESSION_CONFIG["AFTER_HOURS"]["title"]
 
     return None, None
 
 
 def filter_signal_stocks(raw_stocks, session_key, positive_only=False, skip_tickers=None):
     skip_tickers = skip_tickers or set()
-    min_volume = 1000 if session_key == "Pre-Market" else 10000
+    min_volume = get_min_volume(session_key)
     valid = []
 
     for stock in raw_stocks:
@@ -607,7 +649,7 @@ def run_individual_alerts(session_name, signals_data, stock_state):
 def seconds_to_next_session_start():
     ny_tz = pytz.timezone("America/New_York")
     now_ny = datetime.now(ny_tz)
-    starts = [(4, 0), (9, 30), (16, 0)]
+    starts = [(3, 55), (9, 30), (16, 0)]
     for day_offset in range(0, 8):
         day = now_ny + timedelta(days=day_offset)
         if day.weekday() >= 5:
@@ -620,7 +662,7 @@ def seconds_to_next_session_start():
 
 
 def run_session_batch():
-    print("🚀 تشغيل الرادار (تحديث كل 3 دقائق ضمن الجلسات الثلاث)...")
+    print(f"🚀 تشغيل الرادار (الجلسة: {RADAR_SESSION_ENV or 'AUTO'} | الحد الأقصى: {MAX_RUN_SECONDS} ثانية)...")
     start_time = time.time()
     state = load_state()
     last_session_key = None
@@ -629,7 +671,7 @@ def run_session_batch():
     while True:
         elapsed = time.time() - start_time
         if elapsed >= MAX_RUN_SECONDS:
-            print("⏱️ تم الوصول للحد الزمني الآمن للدفعة الحالية؛ سيتم استئنافها عبر الجدولة.")
+            print("⏱️ تم الوصول للحد الزمني المحدد لهذه الجلسة/الدفعة؛ سيتم إغلاق التشغيل بنظافة.")
             break
 
         session_key, session_title = get_market_session_and_name()
@@ -671,10 +713,12 @@ def run_session_batch():
                 wake_at = min(next_tick, now + to_boundary + 0.2)
 
             if wake_at - start_time >= MAX_RUN_SECONDS:
+                print("⏱️ التحديث القادم يتجاوز الحد الزمني للجلسة الحالية؛ إنهاء الدفعة بنظافة.")
                 break
 
-            print(f"💤 التحديث القادم بعد {int(max(0, wake_at - time.time()))} ثانية...")
-            time.sleep(max(0, wake_at - time.time()))
+            sleep_for = max(0.0, wake_at - time.time())
+            print(f"💤 التحديث القادم بعد {int(sleep_for)} ثانية...")
+            time.sleep(sleep_for)
         else:
             if state.get("was_open"):
                 send_telegram_message("🔴 <b>انتهت فترات التداول بالكامل (إغلاق السوق). يتوقف الرادار الآن مؤقتاً لحين الجلسة القادمة.</b>")
