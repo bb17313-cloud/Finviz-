@@ -25,9 +25,10 @@ jobs:
         id: market_check
         run: |
           python3 - <<'EOF'
-          import datetime, pytz, os
+          import datetime, os
+          from zoneinfo import ZoneInfo
 
-          ny_tz = pytz.timezone("America/New_York")
+          ny_tz = ZoneInfo("America/New_York")
           now_ny = datetime.datetime.now(ny_tz)
           weekday = now_ny.weekday() # 0=الإثنين ... 4=الجمعة
           current_time = now_ny.time()
