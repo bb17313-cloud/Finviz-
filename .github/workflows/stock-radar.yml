@@ -12,10 +12,14 @@ concurrency:
   group: stock-radar
   cancel-in-progress: false
 
+permissions:
+  actions: write
+  contents: read
+
 jobs:
   run-radar:
     runs-on: ubuntu-latest
-    timeout-minutes: 350  # ← تعديل (كان 65)
+    timeout-minutes: 350
 
     steps:
       - name: Check US Market Hours & Session
@@ -30,13 +34,13 @@ jobs:
           weekday = now_ny.weekday()  # 0=Mon .. 4=Fri
           current_time = now_ny.time()
 
-          early_start = datetime.time(3, 40)  # ← تعديل (سطر جديد)
+          early_start = datetime.time(3, 40)
           pre_start = datetime.time(3, 55)
           reg_start = datetime.time(9, 30)
           after_start = datetime.time(16, 0)
           market_close = datetime.time(20, 5)
 
-          is_open = (weekday < 5) and (early_start <= current_time <= market_close)  # ← تعديل
+          is_open = (weekday < 5) and (early_start <= current_time <= market_close)
 
           if pre_start <= current_time < reg_start:
               session = "PRE_MARKET"
@@ -51,9 +55,9 @@ jobs:
               session = "CLOSED"
               session_end = now_ny
 
-          run_end = now_ny.replace(hour=20, minute=10, second=0, microsecond=0)  # ← تعديل (سطر جديد)
-          remaining = int((run_end - now_ny).total_seconds())  # ← تعديل
-          max_run = max(60, min(20400, remaining)) if is_open else 0  # ← تعديل (كان 3600)
+          run_end = now_ny.replace(hour=20, minute=10, second=0, microsecond=0)
+          remaining = int((run_end - now_ny).total_seconds())
+          max_run = max(60, min(20400, remaining)) if is_open else 0
 
           ny_time_str = now_ny.strftime("%Y-%m-%d %H:%M:%S %Z")
           ny_date_str = now_ny.strftime("%Y-%m-%d")
@@ -99,8 +103,15 @@ jobs:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHAT_ID: ${{ secrets.CHAT_ID }}
           RADAR_STATE_FILE: radar_state.json
-          RADAR_SESSION: ""  # ← تعديل (فارغ = الكود يحدد الجلسة بنفسه من ساعة نيويورك)
+          RADAR_SESSION: ""
           RADAR_INTERVAL_SECONDS: "180"
           RADAR_MAX_RUN_SECONDS: ${{ steps.market_check.outputs.max_run || '3600' }}
         run: |
           python main.py
+
+      - name: Chain Next Run
+        if: always() && steps.market_check.outputs.is_open == 'true'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run "Stock Finviz & SEC Radar" --ref "${{ github.ref_name }}"
