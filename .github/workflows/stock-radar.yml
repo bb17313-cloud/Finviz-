@@ -19,7 +19,7 @@ permissions:
 jobs:
   run-radar:
     runs-on: ubuntu-latest
-    timeout-minutes: 350
+    timeout-minutes: 340
 
     steps:
       - name: Check US Market Hours & Session
@@ -44,20 +44,17 @@ jobs:
 
           if pre_start <= current_time < reg_start:
               session = "PRE_MARKET"
-              session_end = now_ny.replace(hour=9, minute=30, second=0, microsecond=0)
           elif reg_start <= current_time < after_start:
               session = "REGULAR"
-              session_end = now_ny.replace(hour=16, minute=0, second=0, microsecond=0)
           elif after_start <= current_time <= market_close:
               session = "AFTER_HOURS"
-              session_end = now_ny.replace(hour=20, minute=5, second=0, microsecond=0)
           else:
               session = "CLOSED"
-              session_end = now_ny
 
           run_end = now_ny.replace(hour=20, minute=10, second=0, microsecond=0)
           remaining = int((run_end - now_ny).total_seconds())
-          max_run = max(60, min(20400, remaining)) if is_open else 0
+          # حد أقصى آمن أقل من 340 دقيقة (20400 ثانية)
+          max_run = max(60, min(19800, remaining)) if is_open else 0
 
           ny_time_str = now_ny.strftime("%Y-%m-%d %H:%M:%S %Z")
           ny_date_str = now_ny.strftime("%Y-%m-%d")
@@ -114,4 +111,7 @@ jobs:
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh workflow run "Stock Finviz & SEC Radar" --ref "${{ github.ref_name }}"
+          TARGET_REF: ${{ github.ref_name || 'main' }}
+        run: |
+          sleep 10
+          gh workflow run "Stock Finviz & SEC Radar" --ref "${TARGET_REF}" || gh workflow run "Stock Finviz & SEC Radar" --ref "main"
